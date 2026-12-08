@@ -1,7 +1,8 @@
-// prompt.go 官方 OpenCode 2.2.5 的 system 正文拼装与注入。
+// prompt.go 官方 OpenCode 2.4.6 的 system 正文拼装与注入。
 //
-// 2026-11-04 本机抓包（官方 opencode-cli v2.2.5，匿名免费档）撸清了官方 system 的
-// 真实构成与**顺序**：
+// 2026-12-08 本机抓包（官方 @opencode/cli v2.4.6，匿名免费档）重取了正文；构成与
+// **顺序**与 2.2.5 同构，只换了措辞（`<system-update>`/`<background-result>` 段、
+// `# Code Mode` 新口径、`tools.opencode.session.move` 而不是 `session_move`）：
 //
 //	base prompt（# Harness / # Communication / # Working in codebases / # Your Model /
 //	# Code Mode / ## Code Mode tools …）
@@ -20,16 +21,16 @@
 //	`tools.opencode.session_move` and make the worktree the session's working directory.
 //
 // 三条被本轮抓包**推翻**的旧结论（R152/R153 的错误前提）：
-//   - 官方 2.2.5 的 prompt 开头是 `You are an AI agent running in OpenCode, a coding
-//     agent harness.`，而**不是**资产里的 `You are opencode, an interactive CLI tool`
+//   - 官方 2.x 的 prompt 开头是 `You are an AI agent running in OpenCode, a coding
+//     agent harness.`，而**不是** `You are opencode, an interactive CLI tool`
 //     （R152 抄的是 opencode2api v1.4.6 的 1.x/2.0 快照）；
 //   - `<env>` 块**不是**收尾段——块之后还有一句 worktree 说明（R153 据此把块挪到末尾，
 //     方向反了）；
 //   - 官方 prompt 含机型相关段（`# Your Model` 的模型名、`<available_skills>`、日期、
 //     cwd），故上游**不可能**做全文字面比对；能判的只有形态族与关键标记。
 //
-// 因此本包不再自行拼「base + 自造 env 块 + 自造 skills」，而是**逐字节内嵌官方 2.2.5
-// 正文**（assets/opencode_prompt_2.2.5.txt，8 个占位符），运行期只填真值：
+// 因此本包不再自行拼「base + 自造 env 块 + 自造 skills」，而是**逐字节内嵌官方 2.4.6
+// 正文**（assets/opencode_prompt_2.4.6.txt，8 个占位符），运行期只填真值：
 // 模型名/模型 ID/日期/cwd/工作区根/是否 git 仓/平台/临时目录。
 package oczen
 
@@ -42,8 +43,8 @@ import (
 	"time"
 )
 
-// officialPromptMarker 标记「system 已带官方 2.2.5 正文」，用于幂等：已带则不重复注入。
-// 取官方正文的第一句（抓包逐字），比旧 marker 更能区分版本族。
+// officialPromptMarker 标记「system 已带官方正文」，用于幂等：已带则不重复注入。
+// 取官方正文的第一句（2.2.5/2.4.6 抓包逐字相同，故换版后 marker 不用改）。
 const officialPromptMarker = "You are an AI agent running in OpenCode"
 
 var workDirOnce = sync.OnceValue(func() string {
@@ -129,9 +130,9 @@ func officialModelName(modelID string) string {
 // officialDateFormat 官方 `Today's date:` 的格式（抓包原文 `Wed Nov 04 2026`）。
 const officialDateFormat = "Mon Jan 02 2006"
 
-// officialSystemPrompt 渲染官方 2.2.5 的 system 正文（含 `<env>` 块与块后的 worktree 句）。
+// officialSystemPrompt 渲染官方 2.4.6 的 system 正文（含 `<env>` 块与块后的 worktree 句）。
 //
-// 模板来自 assets/opencode_prompt_2.2.5.txt，8 个占位符各出现一次；缺任何占位符
+// 模板来自 assets/opencode_prompt_2.4.6.txt，8 个占位符各出现一次；缺任何占位符
 // 都不会报错（ReplaceAll 原样保留），但回归测试会断言全部被替换。
 func officialSystemPrompt(model string) string {
 	tpl := officialPromptTemplate
@@ -182,7 +183,7 @@ func textFragments(value any) []string {
 	return nil
 }
 
-// carriesOfficialPrompt 报告一段 content 里是否已经含有官方 2.2.5 正文。
+// carriesOfficialPrompt 报告一段 content 里是否已经含有官方正文。
 func carriesOfficialPrompt(value any) bool {
 	for _, part := range textFragments(value) {
 		if strings.Contains(part, officialPromptMarker) {

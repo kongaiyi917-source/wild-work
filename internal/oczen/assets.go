@@ -1,16 +1,16 @@
-// assets.go 官方 OpenCode 2.2.5 客户端的工具集与系统提示词资产。
+// assets.go 官方 OpenCode 2.4.6 客户端的工具集与系统提示词资产。
 //
-// 两份资产逐字节取自 2026-11-04 对**本机官方客户端**的抓包（本地 HTTP 桩 +
-// `OPENCODE_CONFIG_CONTENT` 覆盖 provider baseURL，原始请求见
-// <项目>\data\oczen-capture-20261104\req-003.json），**不得在本文件里手改**：
-//   - assets/opencode_tools_2.2.5.json  官方 12 个工具（顺序/描述/parameters/strict 全同源）
-//   - assets/opencode_prompt_2.2.5.txt  官方 2.2.5 的 system 正文（8 个占位符待运行期填充）
+// 两份资产逐字节取自 2026-12-08 对**本机官方 2.4.6 CLI** 的抓包（本地 HTTP 桩
+// 监听 127.0.0.1:8899 + `OPENCODE_CONFIG_CONTENT` 把 provider baseURL 指过去，
+// `opencode run --standalone -m opencode/big-pickle`），**不得在本文件里手改**：
+//   - assets/opencode_tools_2.4.6.json  官方 12 个工具（顺序/描述/parameters/strict 全同源）
+//   - assets/opencode_prompt_2.4.6.txt  官方 2.4.6 的 system 正文（8 个占位符待运行期填充）
 //
-// 为什么换掉 R152 的资产：R152 用的是参考实现 opencode2api v1.4.6 的快照，属
-// 1.x/2.0 形态——prompt 开头 `You are opencode, an interactive CLI tool`、13 个
-// 工具（含官方 2.2.5 没有的 `patch`）。2026-11-04 实测：同一台机器、同一出口、
-// 同一匿名免费档，官方 CLI 打 `opencode/big-pickle` **3.7 秒 200**，而本仓整形后的
-// 请求恒 429。故以官方 2.2.5 抓包为准（R154）。
+// 版本沿革：R152 抄参考实现（1.x/2.0 形态，`patch` 等 13 工具）→ R154 换 2.2.5
+// 抓包 → R181 换 2.4.6 抓包。2.4.6 与 2.2.5 的工具**名字与顺序完全相同**，差异只在
+// read/shell/subagent/execute 四个的描述与 read 的 parameters；正文则重写了
+// `# Harness`（`<system-update>` / `<background-result>` 段）并把 `# Code Mode`
+// 收敛成「其余工具直接调用」的新口径。
 package oczen
 
 import (
@@ -21,13 +21,13 @@ import (
 	"sync"
 )
 
-//go:embed assets/opencode_tools_2.2.5.json
+//go:embed assets/opencode_tools_2.4.6.json
 var officialToolsJSON []byte
 
-//go:embed assets/opencode_prompt_2.2.5.txt
+//go:embed assets/opencode_prompt_2.4.6.txt
 var officialPromptTemplate string
 
-// officialToolOrder 官方 2.2.5 抓包里的工具顺序。
+// officialToolOrder 官方 2.4.6 抓包里的工具顺序（与 2.2.5 完全相同）。
 // JSON 数组本身有序，这里显式列出便于断言与「追加顺序即指纹」的复核：
 // 官方把 `execute`（Code Mode）放在**最末**，且**没有** `patch`。
 var officialToolOrder = []string{
@@ -95,7 +95,7 @@ func officialShellDescription(base string) string {
 
 // officialTool 返回一个官方工具的**副本**（Chat 线 function 形状，各带 strict:false）。
 //
-// 描述与 parameters 逐字节取自 2.2.5 抓包；只有 shell 的宿主平台句按运行平台改写，
+// 描述与 parameters 逐字节取自 2.4.6 抓包；只有 shell 的宿主平台句按运行平台改写，
 // 抓包本机是 Windows，故资产里存的也是 Windows 句，替换时三句都试一遍。
 func officialTool(name string) map[string]any {
 	_, index := loadOfficialTools()

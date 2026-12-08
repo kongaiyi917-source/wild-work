@@ -1,6 +1,7 @@
 // constants.go OpenCodeZen 匿名免费通道的常量与静态模型目录。
 //
-// 渠道特性（2026-09 实测，2026-11 随上游闸门更新，见 R69/R126/R152/R154/R155）：
+// 渠道特性（2026-09 实测，2026-11 随上游闸门更新，2026-12 按官方 2.4.6 重校，
+// 见 R69/R126/R152/R154/R155/R181）：
 //   - 匿名凭证是字面量 "public"（Authorization: Bearer public），无需登录、无 token 轮换；
 //   - 上游免费档按「官方 OpenCode 2.x CLI 会话」判定（闸门）：
 //     ① 会话头须匹配官方客户端外形 ses_<12位小写hex><14位Base62>，其 12 位 hex
@@ -8,11 +9,12 @@
 //     48 位，故末三位为 0xFFF-counter，实测只接受 counter 1–63），且时间锚必须
 //     落在「今日 −30 天」窗口内（超窗回 429 FreeUsageLimitError）。摘要段/升序 ID
 //     即便外形正确也被拒（2026-10-13 实盘）。
-//     ② 请求体须整形为官方 CLI 会话：官方 2.2.5 system 正文（prompt.go，内嵌抓包
-//     原文）、官方 **12** 工具全集（assets.go）、客户端工具全部改名成 `clint_*`
-//     （tools.go），并带 `stream_options.include_usage` 与 `max_completion_tokens`
-//     （shape.go）。
-//     ③ 伪装头齐套且**只能带被接受的那些**：v2 UA / x-opencode-client /
+//     ② 请求体须整形为官方 CLI 会话：官方 **2.4.6** system 正文（prompt.go，内嵌
+//     抓包原文）、官方 **12** 工具全集（assets.go）、客户端工具**原样保留**（见
+//     tools.go：`clint_` 前缀本身就是 429 判据，R181）、并带
+//     `stream_options.include_usage` 与 `max_completion_tokens`（shape.go）。
+//     ③ 伪装头齐套且**只能带被接受的那些**：UA `opencode/latest/2.4.6/cli` /
+//     x-opencode-client /
 //     x-opencode-session / x-opencode-session-id / x-session-affinity / X-Session-Id /
 //     裸 40 位小写 hex 的 x-opencode-project（每请求随机）/ `Accept: */*`。
 //     **不得带 x-opencode-request**，project 也不得用 prj_ 前缀
@@ -21,8 +23,9 @@
 //     UTC 零点）；**但恒 429 的原因不是额度**：2026-11-04 实测（R155）同一台机器、
 //     同一出口、同一匿名免费档，官方 2.2.5 CLI 多次 200 并记真实 usage，而同一份
 //     请求体换成 Go/Node/Chrome 的 ClientHello 一律 429。
-//     闸门的真判据是 **TLS ClientHello 指纹**：必须与官方 CLI（Bun 1.4.4/BoringSSL）
-//     一致，见 tlsfp.go —— 整形层（②③）只是形态对齐，不改变放行与否。
+//     TLS 是**必要条件但不充分**：ClientHello 必须与官方 CLI 一致（见 tlsfp.go），
+//     但 R181 实测同一份 2.4.6 ClientHello 下，请求体内容仍能独立决定 200/429
+//     ——故整形层（②）同样是判据的一部分，两者都要对。
 package oczen
 
 import (
@@ -74,10 +77,11 @@ const (
 
 	// userAgent 官方 OpenCode 2.x CLI 的 UA（`opencode/<channel>/<version>/cli`）。
 	//
-	// 版本取 2026-11-01 时 npm 上最新的 2.2.5（magpie 0.1.24 抓包同值；官方
-	// 客户端会自我更新，本仓不联网取版本，属**快照**）。上游 2026-10-26 起对
-	// 「旧客户端的原样 UA」（1.19.0）直接回 429，故版本段落后需要复核。
-	userAgent = "opencode/latest/2.2.5/cli"
+	// 版本取 2026-12-08 时 npm `@opencode/cli` 上的 latest（2.4.6，与本机
+	// `opencode --version` 实取一致），TLS ClientHello 与 system/工具集资产同批
+	// 抓自同一个二进制（R181）。上游会随客户端更新调整闸门口径，故版本段落后
+	// 需要复核（1.19.x 的 UA 已被直接回 429）。
+	userAgent = "opencode/latest/2.4.6/cli"
 
 	// noExpiry 虚拟账号的过期时刻（2100-01-01）。
 	// 必须设成远期值：auth.NeedsRefresh 对 ExpiresAt<=0 恒返回 true，

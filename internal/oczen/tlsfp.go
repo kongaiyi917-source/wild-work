@@ -12,7 +12,7 @@ import (
 	utls "github.com/refraction-networking/utls"
 )
 
-// clientHelloBun 是官方 OpenCode 2.2.5 CLI（Bun 1.4.4 / BoringSSL）发往
+// clientHelloBun 是官方 OpenCode 2.4.6 CLI（Bun / BoringSSL）发往
 // opencode.ai:443 的**原始 TLS ClientHello**（完整 TLS record，1502 B）。
 //
 // 取证（2026-11-04，实测）：免费档闸门判的是 **ClientHello 指纹**，不是请求内容。
@@ -33,9 +33,16 @@ import (
 // 经 HTTPS_PROXY 发起，因此 SNI 就是 opencode.ai，与真实请求逐字节同源。
 //
 // 维护提示：这份指纹是"官方客户端当前长什么样"的快照。若上游更新客户端并更换闸门白名单，
-// 需要重新抓一份（scripts/ 未提供，抓取脚本见运维项目 dev/oczen-tls-test/hello-snoop.js）。
+// 需要重新抓一份。抓法（2026-12-08 实操，无需 MITM）：本地起一个只回
+// `HTTP/1.1 200 Connection established` 的 CONNECT 嗅探器并记录首个 TLS record，
+// 再 `HTTPS_PROXY=http://127.0.0.1:8899 opencode run …` 让官方 CLI 自己握手。
 //
-//go:embed assets/clienthello_bun_2.2.5.bin
+// 2026-12-08 换 2.2.5→2.4.6 快照时实测：两份 Hello 的 JA3 完全一致（md5
+// `1523504b38f0fae0d881d4b6554aac1b`），仅 random/key_share/PSK 等熵字段不同，
+// 即官方 2.2.5 与 2.4.6 的 TLS 外形本就同族——2.4.6 换版**不影响**放行，
+// 真正变的是请求体侧（见 R181）。
+//
+//go:embed assets/clienthello_bun_2.4.6.bin
 var clientHelloBun []byte
 
 // officialClientHelloSpec 把嵌入的 ClientHello 解析成 uTLS 规范。

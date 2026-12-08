@@ -302,7 +302,7 @@ func (c *Client) chatURL() string {
 
 // headered 为上游请求注入 OpenCode 2.x CLI 伪装头（含规范会话头与链路头）。
 //
-// 头集按 2026-11-04 的**官方 2.2.5 抓包**镜像（原始头序：
+// 头集按 2026-12-08 的**官方 2.4.6 抓包**镜像（原始头序：
 // `authorization` → `content-type` → `user-agent` → `b3` → `traceparent` →
 // `x-opencode-client` → `x-opencode-project` → 四个会话头 → `accept`）：
 //   - **不发 `x-opencode-request`**：该关联头一旦出现即判非官方客户端 ⇒ 403；

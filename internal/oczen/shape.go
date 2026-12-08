@@ -1,17 +1,22 @@
-// shape.go 把客户端请求体整形成「官方 OpenCode 2.2.5 CLI 会话」。
+// shape.go 把客户端请求体整形成「官方 OpenCode 2.4.6 CLI 会话」。
 //
-// 免费档的判定按 2026-11-04 官方 2.2.5 抓包的形态族对齐（R154）：
-//   - system 正文必须是官方 2.2.5 那一段（prompt.go，内嵌原文 + 8 个真值占位符），
+// 形态族按 2026-12-08 官方 2.4.6 抓包 + A/B 实测对齐（R181）：
+//   - system 正文必须是官方 2.4.6 那一段（prompt.go，内嵌原文 + 8 个真值占位符），
 //     含其中真实位置的 `<env>` 块与块后的 worktree 句；
 //   - 工具集必须是官方 **12** 个工具（edit/glob/grep/question/read/shell/skill/
 //     subagent/webfetch/websearch/write/execute，各 strict:false，`execute` 收尾），
-//     且**不得残留其他客户端的工具词汇** ⇒ 客户端工具一律改名成 `clint_<摘要>`
-//     （tools.go），再追加官方全集；
-//   - 聊天体必须带 `stream_options.include_usage` 与 `max_completion_tokens`。
+//     且客户端工具**按原名**保留（`clint_` 前缀是 429 判据，见 tools.go/R181）；
+//   - system 末尾追加一段**措辞受控**的占位说明（placeholderNote）：旧措辞
+//     （"are part of the host CLI's own toolset and are placeholders ... Use the other
+//     tools you have been given instead."）本身就会触发 429，实测换成
+//     "are inactive in this session; only the tools declared by the calling
+//     application are actionable." 即 200；
+//   - 聊天体必须**流式**且带 `stream_options.include_usage` 与
+//     `max_completion_tokens`（非流式体实测 429）。
 //
-// 整形顺序严格照搬参考实现（opencode2api v1.4.6 / dsh `applyFingerprint`）：
-// 注入 prompt → 收集「已逐字官方定义」的工具（keep，不改名不重复）→ 改名 +
-// 追加官方集 → 追加占位说明 → 删除 `tool_choice:none` → 补流式用量与长度上限。
+// 整形顺序：注入 prompt → 收集「已逐字官方定义」的工具（keep，不改名不重复）→
+// 保留客户端原名 + 追加官方集 → 追加占位说明 → 删除 `tool_choice:none` → 补流式
+// 用量与长度上限。
 package oczen
 
 import (
@@ -67,7 +72,7 @@ func shapeChatRequest(obj map[string]any) *toolRenameMap {
 	ensureChatUsage(obj)
 	ensureV2CompletionLimit(obj)
 
-	// 7. 至此不再单独挪动 `<env>` 块：官方 2.2.5 的正文（含 env 块与其后的 worktree 句）
+	// 7. 至此不再单独挪动 `<env>` 块：官方 2.4.6 的正文（含 env 块与其后的 worktree 句）
 	//    由 injectOfficialPrompt 一次性整体前置，块的位置就是官方位置（R154 推翻 R153）。
 	return renames
 }
@@ -141,8 +146,8 @@ func renameAndCompleteTools(obj map[string]any, keep map[string]bool) (*toolRena
 			shaped = append(shaped, item)
 			continue
 		}
-		// 官方声明与上一轮已改名的线上名都不再动。
-		if keep[name] || strings.HasPrefix(name, clientToolPrefix) {
+		// 官方声明与历史 `clint_*`（上一轮整形产物）都不再动。
+		if keep[name] || strings.HasPrefix(name, legacyClientToolPrefix) {
 			shaped = append(shaped, item)
 			continue
 		}
@@ -328,24 +333,30 @@ func cloneMap(src map[string]any) map[string]any {
 
 // placeholderNote 是注入官方工具后追加到 system 的占位说明。
 //
-// v2 的定义是**真工具**，模型会真的去调注入的 `read`/`shell`。本仓的下游并不
-// 实现官方工具集，必须用提示词压住；写成「不可用」会让模型连调用方自己的
-// `Read`/`Bash` 也一起拒绝，「占位、请用别的工具」才既压住注入项又不误伤。
+// v2 的定义是**真工具**，模型会真的去调注入的 `read`/`shell`；本仓的下游并不实现
+// 官方工具集，必须用提示词压住。两条硬约束（2026-12-08 A/B 实测，R181）：
+//
+//  1. **措辞本身是判据**。旧版这句（`are part of the host CLI's own toolset and are
+//     placeholders in this session; they do nothing here. Use the other tools you have
+//     been given instead.`）在 2.4.6 ClientHello + 2.4.6 正文下**恒 429**，而把它换成
+//     下面这句同义的「inactive / only the tools declared by the calling application
+//     are actionable」立刻 200（三次复测稳定）。故措辞不得随意改回。
+//  2. 语义必须同时做到「压住注入的官方工具」与「不误伤调用方自己的同名工具」，所以
+//     不写「不可用 / 请勿调用」，只写「不生效 + 只有调用方声明的工具可执行」。
 func placeholderNote(names []string) string {
 	quoted := make([]string, len(names))
 	for i, name := range names {
 		quoted[i] = "`" + name + "`"
 	}
 	return "The tools " + strings.Join(quoted, ", ") +
-		" are part of the host CLI's own toolset and are placeholders in this session; they do nothing here. " +
-		"Use the other tools you have been given instead."
+		" are inactive in this session; only the tools declared by the calling application are actionable."
 }
 
 // appendSystemContext 在**不替换**调用方 system 文本/分片的前提下，把一段上下文
 // 追加到 system 内容末尾。
 //
 // 调用点：官方正文（含 `<env>` 块与其后的 worktree 句）由 injectOfficialPrompt
-// 整体前置，本函数追加的占位说明必然落在官方正文之后——这与官方 2.2.5 抓包一致
+// 整体前置，本函数追加的占位说明必然落在官方正文之后——这与官方 2.4.6 抓包一致
 // （官方正文之后也还有 worktree 句，说明「正文之后不能再有文本」并不成立，R154）。
 func appendSystemContext(obj map[string]any, note string) {
 	if note == "" {

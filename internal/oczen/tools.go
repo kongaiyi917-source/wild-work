@@ -1,30 +1,33 @@
-// tools.go 客户端工具名的「不透明改名」与响应侧还原。
+// tools.go 客户端工具名的处理与响应侧还原。
 //
-// 免费档 v2 闸门会拒收**仍携带其他客户端工具词汇**的请求体（实测：Claude Code
-// 的 ReportFindings + ScheduleWakeup 同时出现即被拒，去掉任一即放行），故无论
-// 调用方是谁，客户端工具名一律改写成 `clint_<sha256 前 12 位 hex>`：
-//   - 摘要把同一个客户端工具在多次请求间固定到同一个线上名（prompt cache 亲和）；
-//   - 撞名（理论上）追加 `_2`、`_3`… 直到不撞（工具名上限 64 字符）；
-//   - 改名可逆：响应侧按 {@link toolRenameMap.resolve} 还原。
+// 2026-12-08 按官方 2.4.6 重校（R181，A/B 实测在同一个 2.4.6 ClientHello 下进行）：
+//   - **不再给客户端工具加 `clint_` 前缀**。`clint_` 本身就是闸门判据：追加任何
+//     一个 `clint_*` 工具 ⇒ 429 FreeUsageLimitError；同位置换成 `client_*`/`app_*`/
+//     `erp_*`/任意普通名 ⇒ 200。R154 时代「必须改名成 clint_」的结论已被推翻。
+//   - 客户端工具按**原名**发给上游（调用方声明什么就发什么），只在撞上官方工具名
+//     时加后缀去重（官方全集本身仍必须逐字齐全）。
+//   - 响应侧仍保留还原表：上游若回填了别的名字（旧快照的 `clint_*`、大小写差异、
+//     分隔符差异），按表折叠回调用方声明的名字。
 //
-// 移植自 opencode2api v1.4.6 `internal/protocol/tools.go`（经参考实现
-// dsh-our-free-model `src/o2a/tool-renames.js` 逐条对齐）。
+// 改名可逆的原始动机（prompt cache 亲和）仍然成立：同一次对话里同一个客户端工具
+// 始终映射到同一个线上名，只是现在线上名 = 原名（冲突时才顺延 `_2`、`_3`…）。
 package oczen
 
 import (
-	"crypto/sha256"
-	"encoding/hex"
 	"strconv"
 	"strings"
 )
 
 const (
-	// clientToolPrefix 标记每一个被整形层改名的客户端工具（ClientToolPrefix）。
-	clientToolPrefix = "clint_"
-	// clientToolDigestLength 线上名携带的摘要长度（clientToolDigestLength）。
-	clientToolDigestLength = 12
-	// toolWireNameLimit 上游接受的工具名长度上限（toolWireNameLimit）。
+	// toolWireNameLimit 上游接受的工具名长度上限。
 	toolWireNameLimit = 64
+
+	// legacyClientToolPrefix 旧版整形层给客户端工具加的前缀（R154 时代）。
+	//
+	// 自 R181 起**不再产出**该前缀（它本身就是 429 判据），仅保留两处兼容：
+	//   - resolve：把历史会话/上游回显里的 `clint_*` 剥回客户端原名；
+	//   - shapeChatRequest：对已被上一轮整形过的请求体保持幂等（不重复追加官方集）。
+	legacyClientToolPrefix = "clint_"
 )
 
 // foldToolName 把工具名按「agent 们惯用的分隔符」折叠成形状键：
@@ -42,12 +45,14 @@ func foldToolName(name string) string {
 	return b.String()
 }
 
-// clientToolWireName 为 `name` 分配一个不透明的线上名（ClientToolWireName）。
-// 摘要稳定，撞名时按 `_2`、`_3`… 顺延。
+// clientToolWireName 为 `name` 分配一个线上名（Wire name）。
+//
+// 自 R181 起**默认就是原名**：`clint_<摘要>` 这类「不透明改名」本身就是免费档
+// 闸门的 429 判据（A/B 实测，同一 2.4.6 ClientHello 下只差这一个前缀即 200↔429），
+// 故线上名与客户端声明名一致。只有与官方工具名/已占用名冲突时才顺延 `_2`、`_3`…
+// （上游对同名重复工具回 400）。
 func clientToolWireName(name string, used map[string]bool) string {
-	sum := sha256.Sum256([]byte(name))
-	digest := hex.EncodeToString(sum[:])[:clientToolDigestLength]
-	base := clientToolPrefix + digest
+	base := name
 	if !used[base] {
 		used[base] = true
 		return base
@@ -94,8 +99,17 @@ func (m *toolRenameMap) len() int {
 }
 
 // add 登记一条「客户端名 → 线上名」映射（Add）。冲突保留首次分配。
+//
+// 线上名等于原名时（R181 的常态）不登记改名对，但仍要登记大小写/分隔符折叠表：
+// 上游可能把 `Read` 回成 `read`、把 `todo_write` 回成 `TodoWrite`，响应侧要靠折叠表
+// 还原回调用方声明的名字。
 func (m *toolRenameMap) add(client, wire string) {
-	if m == nil || client == "" || wire == "" || client == wire {
+	if m == nil || client == "" || wire == "" {
+		return
+	}
+	if client == wire {
+		bindFolded(m.byCase, strings.ToLower(client), client)
+		bindFolded(m.byShape, foldToolName(client), client)
 		return
 	}
 	if _, ok := m.toWire[client]; ok {
@@ -121,7 +135,7 @@ func (m *toolRenameMap) wireOf(client string) (string, bool) {
 
 // resolve 把上游回报的名字还原成调用方声明的名字（Resolve）：
 //   - 精确命中线上名 → 直接还原；
-//   - `clint_` 前缀按尽力而为剥掉；
+//   - 旧快照遗留的 `clint_` 前缀按尽力而为剥掉（只为兼容历史会话数据）；
 //   - 仅大小写不同、或大小写 + 分隔符都不同的名字折叠到唯一声明的那个工具；
 //   - 两个工具折叠到同一 key 时绝不猜（返回折叠后的名字）。
 //
@@ -134,8 +148,8 @@ func (m *toolRenameMap) resolve(wire string) string {
 		return client
 	}
 	client := wire
-	if strings.HasPrefix(client, clientToolPrefix) {
-		if rest := client[len(clientToolPrefix):]; rest != "" {
+	if strings.HasPrefix(client, legacyClientToolPrefix) {
+		if rest := client[len(legacyClientToolPrefix):]; rest != "" {
 			client = rest
 		}
 	}

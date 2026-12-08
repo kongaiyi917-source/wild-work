@@ -220,9 +220,10 @@ func TestShapeChatRequestOfficialToolset(t *testing.T) {
 	}
 }
 
-// TestShapeChatRequestRenamesClientTools 客户端工具必须改名成不透明线上名，
-// 且 tool_choice 与 messages.tool_calls 里的引用同步改写（保证 body 自洽）。
-func TestShapeChatRequestRenamesClientTools(t *testing.T) {
+// TestShapeChatRequestKeepsClientToolNames 客户端工具必须**按原名**发给上游：
+// R181 实测 `clint_` 前缀本身就是免费档闸门的 429 判据，故整形层不得再引入它；
+// 与官方工具名冲突时才顺延 `_2`，且 tool_choice / messages.tool_calls 同步改写。
+func TestShapeChatRequestKeepsClientToolNames(t *testing.T) {
 	obj := map[string]any{
 		"model":  "big-pickle",
 		"stream": true,
@@ -242,22 +243,21 @@ func TestShapeChatRequestRenamesClientTools(t *testing.T) {
 	}
 
 	renames := shapeChatRequest(obj)
-	wire, ok := renames.wireOf("ReportFindings")
-	if !ok {
-		t.Fatal("客户端工具未登记改名")
+	// 名不变 ⇒ 不需要登记改名表（add 对同值对是 no-op），但 body 里必须是原名。
+	if n := renames.len(); n != 0 {
+		t.Fatalf("客户端工具名未变化时不应产生改名记录，实际 %d 条", n)
 	}
-	if !strings.HasPrefix(wire, clientToolPrefix) || len(wire) != len(clientToolPrefix)+clientToolDigestLength {
-		t.Fatalf("线上名形态不符: %q", wire)
-	}
-	if got := renames.resolve(wire); got != "ReportFindings" {
-		t.Fatalf("resolve(%q) = %q, want ReportFindings", wire, got)
+	if got := renames.resolve("ReportFindings"); got != "ReportFindings" {
+		t.Fatalf("resolve 回原名失败: %q", got)
 	}
 	names := toolNames(obj)
-	if names["ReportFindings"] {
-		t.Fatalf("客户端原名不得残留在 tools 里: %v", names)
+	if !names["ReportFindings"] {
+		t.Fatalf("客户端工具名必须原样保留在 tools 里: %v", names)
 	}
-	if !names[wire] {
-		t.Fatalf("改名后的工具不在 tools 里: %v", names)
+	for name := range names {
+		if strings.HasPrefix(name, legacyClientToolPrefix) {
+			t.Fatalf("整形层不得再产出 clint_ 前缀: %q", name)
+		}
 	}
 	for _, want := range officialToolOrder {
 		if !names[want] {
@@ -267,8 +267,8 @@ func TestShapeChatRequestRenamesClientTools(t *testing.T) {
 
 	choice, _ := obj["tool_choice"].(map[string]any)
 	choiceFn, _ := choice["function"].(map[string]any)
-	if choiceFn["name"] != wire {
-		t.Errorf("tool_choice 未同步改名: %v", obj["tool_choice"])
+	if choiceFn["name"] != "ReportFindings" {
+		t.Errorf("tool_choice 未保持原名: %v", obj["tool_choice"])
 	}
 
 	msgs, _ := obj["messages"].([]any)
@@ -282,8 +282,8 @@ func TestShapeChatRequestRenamesClientTools(t *testing.T) {
 			callName = fn["name"]
 		}
 	}
-	if callName != wire {
-		t.Errorf("messages.tool_calls 未同步改名: %v", callName)
+	if callName != "ReportFindings" {
+		t.Errorf("messages.tool_calls 未保持原名: %v", callName)
 	}
 
 	// 同名再整形一轮必须幂等（线上名不得被再次改名）。
@@ -964,8 +964,8 @@ func TestOfficialPromptPrependedToFragmentSystem(t *testing.T) {
 // 都要还原成调用方声明的名字，且不得吞掉终止帧。
 func TestNewToolNameReaderRestoresClientNames(t *testing.T) {
 	renames := newToolRenameMap()
-	renames.add("ReportFindings", "clint_0123456789ab")
-	renames.add("Read", "clint_ba9876543210")
+	renames.add("ReportFindings", "clint_0123456789ab") // 历史会话数据里的旧前缀
+	renames.add("Read", "Read")
 
 	stream := strings.Join([]string{
 		`data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"clint_0123456789ab","arguments":"{}"}}]}}]}`,
@@ -987,7 +987,7 @@ func TestNewToolNameReaderRestoresClientNames(t *testing.T) {
 	if !strings.Contains(text, `"name":"Read"`) {
 		t.Errorf("官方 read 未折叠回客户端声明的 Read: %s", text)
 	}
-	if strings.Contains(text, clientToolPrefix) {
+	if strings.Contains(text, legacyClientToolPrefix) {
 		t.Errorf("线上名泄漏给客户端: %s", text)
 	}
 	if !strings.Contains(text, "[DONE]") {
