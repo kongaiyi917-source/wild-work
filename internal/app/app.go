@@ -6435,20 +6435,46 @@ func (a *App) RefreshPricing() {
 				continue
 			}
 		}
-		pricing, err := rt.Upstream.FetchModelPricing(acct)
-		if err != nil {
-			// 401 同样先刷新再重试一次，避免费率因过期 token 长期拉不到。
-			if a.refreshIfSessionDead(rt, acct, err) {
-				pricing, err = rt.Upstream.FetchModelPricing(acct)
+		accounts := []*auth.Auth{acct}
+		if rt.Kind == provider.Raccoon {
+			// 订阅模型费率也只存在于订阅号目录；按账号聚合，不能只抽一个普通号。
+			accounts = nil
+			for _, status := range rt.Pool.List() {
+				if account := rt.Pool.AuthByUID(status.UID); account != nil {
+					accounts = append(accounts, account)
+				}
 			}
 		}
-		if err != nil {
-			errs = append(errs, fmt.Sprintf("%s: %s", rt.Kind, shortErr(err)))
-			log.Printf("pricing fetch failed platform=%s err=%v", rt.Kind, err)
-			continue
+		for _, account := range accounts {
+			if account.NeedsRefresh(10 * time.Minute) {
+				if err := provider.RefreshOnce(account, func() error {
+					if !account.NeedsRefresh(10 * time.Minute) {
+						return nil
+					}
+					if err := rt.Upstream.RefreshToken(account); err != nil {
+						return err
+					}
+					return account.SaveAtomic()
+				}); err != nil {
+					errs = append(errs, fmt.Sprintf("%s/%s: token refresh failed", rt.Kind, account.UID))
+					continue
+				}
+			}
+			pricing, err := rt.Upstream.FetchModelPricing(account)
+			if err != nil {
+				// 401 同样先刷新再重试一次，避免费率因过期 token 长期拉不到。
+				if a.refreshIfSessionDead(rt, account, err) {
+					pricing, err = rt.Upstream.FetchModelPricing(account)
+				}
+			}
+			if err != nil {
+				errs = append(errs, fmt.Sprintf("%s/%s: %s", rt.Kind, account.UID, shortErr(err)))
+				log.Printf("pricing fetch failed platform=%s uid=%s err=%v", rt.Kind, account.UID, err)
+				continue
+			}
+			allPricing = append(allPricing, pricing...)
+			log.Printf("pricing fetched platform=%s uid=%s count=%d", rt.Kind, account.UID, len(pricing))
 		}
-		allPricing = append(allPricing, pricing...)
-		log.Printf("pricing fetched platform=%s count=%d", rt.Kind, len(pricing))
 	}
 
 	// 排序：按渠道 + 倍率

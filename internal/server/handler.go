@@ -73,6 +73,13 @@ type Runtime struct {
 	// 由渠道装配层注入（当前仅 codearts），server 不需要认识具体渠道。
 	ModelFilter func([]provider.ModelInfo) []provider.ModelInfo
 
+	// ModelAccounts 声明模型目录是账号权益的并集（当前 raccoon）。
+	// 打开后 fetchRuntimeModels 逐个账号拉取并合并，选号也按账号目录过滤。
+	ModelAccounts bool
+
+	// catalogMu 串行化账号目录懒发现，避免粘性/并发路由重复拉同一账号。
+	catalogMu sync.Mutex
+
 	mu       sync.RWMutex
 	models   []provider.ModelInfo
 	fetched  time.Time
@@ -333,6 +340,11 @@ func (h *Handler) pickWithSticky(rt *Runtime, model string) *auth.Auth {
 	// 尝试粘性路由
 	if sticky != nil && sticky.uid != "" && sticky.reqCount < sticky.maxReqs {
 		acct := rt.Pool.AuthByUID(sticky.uid)
+		if acct != nil && !h.accountSupportsModel(rt, acct, model) {
+			// 粘性只同渠道，不保证同模型权益：普通号不能接走订阅号的 -p 请求。
+			h.stickyClear(rt)
+			acct = nil
+		}
 		if acct != nil {
 			status, ok := rt.Pool.Status(sticky.uid)
 			modelCooled := ok && status.ModelCooling != nil && status.ModelCooling[model].After(time.Now())
@@ -360,7 +372,7 @@ func (h *Handler) pickWithSticky(rt *Runtime, model string) *auth.Auth {
 	}
 
 	// 降级：选择对当前模型可用的、余额最高的 healthy 账号
-	acct := rt.Pool.PickForModel(model)
+	acct := h.pickPoolForModel(rt, model)
 	if acct == nil {
 		return nil
 	}
@@ -388,7 +400,7 @@ func expiresToday(unixSec int64, now time.Time) bool {
 // 必须与「会话粘性」共存：让位只发生一次，之后 sticky 记录指向新账号（reqCount 归零），
 // 后续请求继续走同一账号，直到 50 次阈值或它变得不健康。
 func (h *Handler) yieldForExpiringToday(rt *Runtime, model, stickyUID string, now time.Time) *auth.Auth {
-	best := rt.Pool.PickForModel(model)
+	best := h.pickPoolForModel(rt, model)
 	if best == nil || best.UID == stickyUID {
 		return nil
 	}
@@ -713,12 +725,16 @@ func (h *Handler) fetchRuntimeModels(rt *Runtime) []provider.ModelInfo {
 	// 因此「拉不到」不等于「渠道没有模型」：换下一个账号重试，
 	// 只有所有候选账号都失败，才认领渠道级失败（与旧语义一致，进负缓存）。
 	tried := make(map[string]bool, 4)
+	limit := maxModelsFetchAccounts
+	if rt.ModelAccounts {
+		limit = len(rt.Pool.List()) // 权益并集必须覆盖所有账号，否则订阅号仍可能消失
+	}
 	var (
 		lastUID string
 		lastErr error
 		infos   []provider.ModelInfo
 	)
-	for attempt := 0; attempt < maxModelsFetchAccounts; attempt++ {
+	for attempt := 0; attempt < limit; attempt++ {
 		acct := rt.Pool.PickExcluding(tried)
 		if acct == nil {
 			break
@@ -730,16 +746,26 @@ func (h *Handler) fetchRuntimeModels(rt *Runtime) []provider.ModelInfo {
 		// 拿过期 token 拉 FetchModels → 401 → 静默失败 → 负缓存 5min，
 		// 费率面板整组消失，最坏要等 30min ticker 才补拉（不变量 19）。
 		if acct.NeedsRefresh(10 * time.Minute) {
-			if err := rt.Upstream.RefreshToken(acct); err != nil {
+			if err := provider.RefreshOnce(acct, func() error {
+				if !acct.NeedsRefresh(10 * time.Minute) {
+					return nil
+				}
+				if err := rt.Upstream.RefreshToken(acct); err != nil {
+					return err
+				}
+				return acct.SaveAtomic()
+			}); err != nil {
 				log.Printf("models fetch token refresh failed platform=%s uid=%s err=%v", rt.Kind, acct.UID, err)
-			} else if serr := acct.SaveAtomic(); serr != nil {
-				log.Printf("models fetch token save failed platform=%s uid=%s err=%v", rt.Kind, acct.UID, serr)
 			}
 		}
 		got, err := rt.Upstream.FetchModels(acct)
 		if err == nil && len(got) > 0 {
-			infos = got
-			break
+			if !rt.ModelAccounts {
+				infos = got
+				break
+			}
+			infos = append(infos, got...) // 账号权益并集；按 ID 去重见提交前处理
+			continue                      // 成功账号不写失败日志
 		}
 		lastErr = err
 		if err == nil {
@@ -750,6 +776,7 @@ func (h *Handler) fetchRuntimeModels(rt *Runtime) []provider.ModelInfo {
 		// 换号重试时同样逐条留痕，否则用户只看到渠道消失、查不到是谁拖垮的。
 		log.Printf("models fetch failed platform=%s uid=%s err=%v n=%d", rt.Kind, acct.UID, lastErr, len(got))
 	}
+	infos = mergeModelInfos(infos)
 	if len(infos) == 0 {
 		now := time.Now()
 		rt.mu.Lock()
@@ -779,6 +806,90 @@ func (h *Handler) fetchRuntimeModels(rt *Runtime) []provider.ModelInfo {
 		dynamicModelsCache.Unlock()
 	}
 	return applyModelFilter(filter, infos)
+}
+
+// mergeModelInfos 合并账号目录并集，按 ID 去重并保留首次出现的顺序。
+func mergeModelInfos(infos []provider.ModelInfo) []provider.ModelInfo {
+	if len(infos) < 2 {
+		return infos
+	}
+	seen := make(map[string]bool, len(infos))
+	out := make([]provider.ModelInfo, 0, len(infos))
+	for _, mi := range infos {
+		if seen[mi.ID] {
+			continue
+		}
+		seen[mi.ID] = true
+		out = append(out, mi)
+	}
+	return out
+}
+
+// pickPoolForModel 保持 R112 健康度/到期排序，只跳过不支持该模型的账号。
+// 未声明 ModelAccounts 的渠道完全沿用旧行为。
+func (h *Handler) pickPoolForModel(rt *Runtime, model string, tried ...map[string]bool) *auth.Auth {
+	var excluded map[string]bool
+	if len(tried) > 0 {
+		excluded = tried[0]
+	}
+	if !rt.ModelAccounts {
+		return rt.Pool.PickExcludingForModel(excluded, model)
+	}
+	skipped := make(map[string]bool)
+	if excluded != nil {
+		// 本请求已试过的账号与「权益不支持」是两种排除原因，不能丢 tried。
+		for uid := range excluded {
+			skipped[uid] = true
+		}
+	}
+	for {
+		// 每次重新按 R112 排序选最优候选；不支持才排除，保持原有排序语义。
+		acct := rt.Pool.PickExcludingForModel(skipped, model)
+		if acct == nil {
+			return nil
+		}
+		if h.accountSupportsModel(rt, acct, model) {
+			return acct
+		}
+		skipped[acct.UID] = true
+	}
+}
+
+// accountSupportsModel 查询账号权益；目录未知时做一次有界懒发现。
+// 拉取失败按「未知」放行，交给 ChatStream 的静态校验兜底，避免网络抖动误停账号。
+func (h *Handler) accountSupportsModel(rt *Runtime, a *auth.Auth, model string) bool {
+	cap, ok := rt.Upstream.(provider.ModelAvailability)
+	if !ok || a == nil {
+		return true
+	}
+	if supported, known := cap.SupportsModel(a, model); known {
+		return supported
+	}
+	rt.catalogMu.Lock()
+	defer rt.catalogMu.Unlock()
+	if supported, known := cap.SupportsModel(a, model); known {
+		return supported
+	}
+	if a.NeedsRefresh(h.cfg.RefreshSkew) {
+		if err := provider.RefreshOnce(a, func() error {
+			if !a.NeedsRefresh(h.cfg.RefreshSkew) {
+				return nil
+			}
+			if err := rt.Upstream.RefreshToken(a); err != nil {
+				return err
+			}
+			return a.SaveAtomic()
+		}); err != nil {
+			log.Printf("models lazy refresh failed platform=%s uid=%s err=%v", rt.Kind, a.UID, err)
+			return true
+		}
+	}
+	if _, err := rt.Upstream.FetchModels(a); err != nil {
+		log.Printf("models lazy fetch failed platform=%s uid=%s err=%v", rt.Kind, a.UID, err)
+		return true
+	}
+	supported, known := cap.SupportsModel(a, model)
+	return !known || supported
 }
 
 // applyModelFilter 出口过滤的薄封装：filter 为 nil 时原样返回（零开销，不受影响渠道）。
@@ -1081,7 +1192,7 @@ func (h *Handler) serveRotation(
 		if tried[acct.UID] {
 			// 粘性路由选回已尝试的账号，清除粘性记录后重试
 			h.stickyClear(rt)
-			acct = rt.Pool.PickExcludingForModel(tried, model)
+			acct = h.pickPoolForModel(rt, model, tried)
 			if acct == nil {
 				break
 			}
@@ -1688,18 +1799,8 @@ func ledgerModelOf(clientModel string) string { return provider.UpstreamModelOf(
 // 注意本函数对「整渠道全灭」（无任何健康账号）同样返回 false——
 // 这正是降级链该顶上的两种形态（模型全冷 / 整渠道全灭），调用方不得
 // 再额外要求「渠道内有健康账号」才降级（R54，PR #127 修正的旧判据）。
-func modelHasCapacity(rt *Runtime, model string) bool {
-	now := time.Now()
-	for _, s := range rt.Pool.List() {
-		if s.Disabled || s.Cooling {
-			continue
-		}
-		if t, ok := s.ModelCooling[model]; ok && t.After(now) {
-			continue
-		}
-		return true
-	}
-	return false
+func (h *Handler) modelHasCapacity(rt *Runtime, model string) bool {
+	return h.pickPoolForModel(rt, model) != nil
 }
 
 // pickModelFallback 模型降级链解析：请求模型在本渠道已无账号可承载时
@@ -1727,7 +1828,7 @@ func (h *Handler) pickModelFallback(rt *Runtime, model string, skipSameChannel b
 	if len(rules) == 0 {
 		return "", false
 	}
-	if modelHasCapacity(rt, model) {
+	if h.modelHasCapacity(rt, model) {
 		return "", true // 未全冷：走原路由，并告知探针「容量已在」
 	}
 	// 未全冷之外（模型全冷 / 整渠道全灭）都继续往下遍历规则找备胎：
@@ -1753,7 +1854,7 @@ func (h *Handler) pickModelFallback(rt *Runtime, model string, skipSameChannel b
 				// 重打一遍必然二次撞墙（详见调用点注释）。继续往链后找跨渠道候选。
 				continue
 			}
-			if modelHasCapacity(rt2, m2) {
+			if h.modelHasCapacity(rt2, m2) {
 				return to, false
 			}
 		}

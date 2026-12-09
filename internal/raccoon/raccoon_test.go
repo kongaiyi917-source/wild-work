@@ -104,7 +104,7 @@ func TestKnownModelAcceptsLiveCatalog(t *testing.T) {
 	}
 
 	// 拉过目录后，该模型应被接受。
-	if !c.knownModel(live) {
+	if !c.accountKnownModel(a, live) {
 		t.Fatalf("拉取动态目录后 %q 仍被判未知（面板列出却调不动）", live)
 	}
 	// 真调一次：不应再返回本地 400 model_not_found。
@@ -117,7 +117,7 @@ func TestKnownModelAcceptsLiveCatalog(t *testing.T) {
 	}
 
 	// 单调扩大：目录里没出现的旧模型不应被忘掉。
-	if !c.knownModel("sn-kimi-k3") {
+	if !c.accountKnownModel(a, "sn-kimi-k3") {
 		t.Fatal("已知模型不应被遗忘")
 	}
 }

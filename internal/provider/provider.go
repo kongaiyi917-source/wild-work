@@ -606,6 +606,13 @@ type Upstream interface {
 	Aggregate(r io.Reader, model string) (map[string]any, error)
 }
 
+// ModelAvailability 是可选能力：模型目录/权益按账号而不同的渠道实现它。
+// SupportsModel 返回（是否支持，目录是否已确认）；第二项为 false 表示尚未拿到目录，
+// 调用方应沿用兼容策略，不能把「未知」当成「不支持」而永久排除账号。
+type ModelAvailability interface {
+	SupportsModel(a *auth.Auth, model string) (supported, catalogKnown bool)
+}
+
 // AccessTokenRefresher 是可选的渠道能力：没有独立 refresh token、靠轮换
 // access token 自身续期的上游（如 TeleAgent）实现它。未实现的渠道仍只认
 // RefreshToken —— 例如 ModelScope 的 ms- token 根本没有续期端点。

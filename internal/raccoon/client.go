@@ -38,15 +38,11 @@ type Client struct {
 	// 兜底（R118：≥180s，本渠道上游首字节常态 60~100s）。
 	IdleTimeout time.Duration
 
-	// liveMu 保护 liveIDs（动态目录缓存）。
-	//
-	// 为什么需要它：ChatStream 会本地校验模型名（上游对未知模型静默回落，见 KnownModel），
-	// 但**只能用静态表** ⇒ 上游目录新增的模型（如 sn-sensenova-6-8-flash）会被本地误拒，
-	// 而同一个模型正被 /v1/models 正常透出（它读的是动态目录）——"面板列出却调不动"。
-	// 故每次 fetchCatalog 成功后把目录记下来，供校验时与静态表取并集。
-	// 单调扩大：已知集合只增不减，避免目录瞬时抖动把可用模型判成未知。
-	liveMu  sync.RWMutex
-	liveIDs map[string]bool
+	// liveMu 保护按账号分桶的动态目录。模型是账号权益，不是渠道权益：
+	// 订阅号的 -p 模型不能被普通号借用，普通号见过某模型也不代表订阅号支持它。
+	// 仅成功拉取时替换该账号快照；失败不写入，避免瞬时故障抹掉已知能力。
+	liveMu   sync.RWMutex
+	liveByID map[string]map[string]bool
 
 	// Base 网关基址（默认 LLMBase）；测试注入 httptest 假上游用，生产不设。
 	Base string
@@ -304,7 +300,7 @@ func (c *Client) ChatStream(a *auth.Auth, body []byte) (rc io.ReadCloser, status
 	// 模型名本地校验：阶段 C 实测确认上游对未知模型**静默回落到默认模型**并返回 200，
 	// 不校验会让用户以为在用 A 模型、实际消耗 B 模型的额度。
 	// 校验集合 = 静态表 ∪ 已拉取到的动态目录（后者由 FetchModels/FetchModelPricing 填充）。
-	if m := modelOf(body); m != "" && !c.knownModel(m) {
+	if m := modelOf(body); m != "" && !c.accountKnownModel(a, m) {
 		return nil, http.StatusBadRequest, []byte(unknownModelBody(m)), nil
 	}
 	orig := body
@@ -424,35 +420,58 @@ func modelOf(body []byte) string {
 	return strings.TrimSpace(probe.Model)
 }
 
-// knownModel 模型名是否可接受（ChatStream 的本地校验入口）。
-//
-// 判据 = KnownModel（静态表 + 默认模型 + 客户端别名） ∪ 已拉取到的动态目录。
-// 动态部分**必须**参与：/v1/models 透出的是动态目录（FetchModels 的结果），
-// 只认静态表会导致"面板列出却调不动"（2026-10-05 实测 sn-sensenova-6-8-flash：
-// 上游 200 正常服务，本地 400 未知模型）。
-func (c *Client) knownModel(id string) bool {
-	if KnownModel(id) {
-		return true
+// knownModel 仅查询静态表；账号动态权益由 accountKnownModel 校验。
+func (c *Client) knownModel(id string) bool { return KnownModel(id) }
+
+// accountKnownModel 校验当前账号是否能使用该模型。
+// 已取得该账号目录时，目录是权威判据（静态表不能替它证明权益）；尚未取得目录时，
+// 保留静态表兼容，但绝不借用其它账号见过的动态模型。
+func (c *Client) accountKnownModel(a *auth.Auth, id string) bool {
+	if ids, ok := c.accountModels(a); ok {
+		return ids[id]
 	}
-	c.liveMu.RLock()
-	ok := c.liveIDs[id]
-	c.liveMu.RUnlock()
-	return ok
+	return KnownModel(id)
 }
 
-// rememberLiveModels 记下动态目录里的模型名（单调扩大，只增不减）。
-// 目录瞬时拉取失败/上游临时抽掉某模型时，不应把已确认可用的模型判成未知。
-func (c *Client) rememberLiveModels(ids ...string) {
-	c.liveMu.Lock()
-	defer c.liveMu.Unlock()
-	if c.liveIDs == nil {
-		c.liveIDs = make(map[string]bool, len(ids))
+// SupportsModel 实现 provider.ModelAvailability，供 server 在选号前过滤账号权益。
+// 第二项 false 表示尚未拿到该账号目录，调用方不能把「未知」当成「不支持」。
+func (c *Client) SupportsModel(a *auth.Auth, model string) (bool, bool) {
+	ids, ok := c.accountModels(a)
+	if !ok {
+		return false, false
 	}
+	return ids[model], true
+}
+
+// accountModels 返回该账号最近一次成功拉取的目录快照。
+func (c *Client) accountModels(a *auth.Auth) (map[string]bool, bool) {
+	if a == nil {
+		return nil, false
+	}
+	c.liveMu.RLock()
+	defer c.liveMu.RUnlock()
+	ids, ok := c.liveByID[accountKey(a)]
+	return ids, ok
+}
+
+// rememberLiveModels 记录/替换账号自己的动态目录（不截断、不改写模型 ID）。
+func (c *Client) rememberLiveModels(a *auth.Auth, ids ...string) {
+	if a == nil {
+		return
+	}
+	set := make(map[string]bool, len(ids))
 	for _, id := range ids {
 		if id = strings.TrimSpace(id); id != "" {
-			c.liveIDs[id] = true
+			set[id] = true
 		}
 	}
+	key := accountKey(a)
+	c.liveMu.Lock()
+	defer c.liveMu.Unlock()
+	if c.liveByID == nil {
+		c.liveByID = make(map[string]map[string]bool)
+	}
+	c.liveByID[key] = set
 }
 
 // unknownModelBody 未知模型时返回的 OpenAI 风格 400（不请求上游）。
@@ -522,7 +541,7 @@ func (c *Client) fetchCatalog(a *auth.Auth) (*catalogResp, []catalogModel, error
 			ids = append(ids, id)
 		}
 	}
-	c.rememberLiveModels(ids...)
+	c.rememberLiveModels(a, ids...)
 	return &out, models, nil
 }
 
